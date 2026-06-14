@@ -4,46 +4,31 @@ import pandas as pd
 import numpy as np
 
 class SkeletonDataset(torch.utils.data.Dataset):
-    def __init__(self, root_dir, seq_len=30, skip_frame=4):
+
+    def __init__(self, root_dir, seq_len=200, skip=2):
         self.files = []
         self.labels = []
-
         self.seq_len = seq_len
-        self.skip_frame = skip_frame
+        self.skip = skip
 
-        # ===== 读取所有CSV =====
-        for fname in os.listdir(root_dir):
-            if fname.endswith(".csv"):
-                path = os.path.join(root_dir, fname)
-                self.files.append(path)
+        for f in os.listdir(root_dir):
+            if f.endswith(".csv"):
+                self.files.append(os.path.join(root_dir, f))
 
-                # 🔥 从文件名解析 action 标签
-                # subject001-action003-move005.csv
-                action = int(fname.split("-")[1].replace("action", ""))
-                self.labels.append(action - 1)  # 从0开始
+                action = int(f.split("-")[1].replace("action", ""))
+                self.labels.append(action - 1)
 
-    # =========================
-    # 🔥 关键：适配TAK CSV
-    # =========================
     def load_file(self, path):
+        df = pd.read_csv(path, skiprows=7)
 
-        # TAK文件：前7行是说明
-        df = pd.read_csv(path, skiprows=7, header=None)
+        # 只保留数值列
+        df = df.select_dtypes(include=['number'])
 
-        # ⚠️ 自动判断列数（防止不同版本CSV）
-        if df.shape[1] < 5:
-            raise ValueError(f"CSV列数异常: {path}")
+        # ⭐⭐⭐关键修复1：清理 NaN / Inf
+        df = df.replace([np.inf, -np.inf], np.nan)
+        df = df.fillna(0)
 
-        # =========================
-        # 提取 XYZ（核心！）
-        # =========================
-        # 根据你描述：XYZ在中间列（通常是3~5列）
-        xyz = df.iloc[:, 2:5].values  # X,Y,Z
-
-        # 转float
-        xyz = np.array(xyz, dtype=np.float32)
-
-        return xyz
+        return df.values.astype(np.float32)
 
     def __len__(self):
         return len(self.files)
@@ -53,17 +38,38 @@ class SkeletonDataset(torch.utils.data.Dataset):
         data = self.load_file(self.files[idx])
         label = self.labels[idx]
 
-        # ===== 时间采样 =====
-        data = data[::self.skip_frame]
+        # ========= 1. 时间采样 =========
+        data = data[::self.skip]
 
-        # ===== 长度统一 =====
-        if len(data) < self.seq_len:
-            pad = np.zeros((self.seq_len - len(data), 3))
-            data = np.vstack((data, pad))
+        # ========= 2. 固定时间长度 =========
+        T = self.seq_len
+        if len(data) < T:
+            pad = np.zeros((T - len(data), data.shape[1]))
+            data = np.vstack([data, pad])
         else:
-            data = data[:self.seq_len]
+            data = data[:T]
 
-        # ===== [T,3] → [3,T] =====
-        data = np.transpose(data, (1, 0))
+        # ========= 3. 关节数 =========
+        joint_dim = 7
+        V = data.shape[1] // joint_dim
 
-        return torch.tensor(data, dtype=torch.float32), torch.tensor(label)
+        V = min(V, 80)   # 防86/87问题
+
+        data = data[:, :V * joint_dim]
+        data = data.reshape(T, V, joint_dim)
+
+        # ========= 4. Position + Rotation =========
+        rot = data[:, :, 0:4]
+        pos = data[:, :, 4:7]
+
+        feat = np.concatenate([rot, pos], axis=2)
+
+        # ⭐⭐⭐关键修复2：防止数值爆炸
+        feat = np.clip(feat, -10, 10)
+
+        feat = np.transpose(feat, (2, 0, 1))  # [7,T,V]
+
+        # ⭐⭐⭐关键修复3：压缩V（避免模型不稳定）
+        feat = feat.reshape(7, T * V) # [7,T]
+
+        return torch.tensor(feat, dtype=torch.float32), torch.tensor(label)

@@ -5,7 +5,7 @@ class ActionModel(nn.Module):
     def __init__(self, num_classes=8):
         super().__init__()
 
-        self.conv = nn.Conv1d(3, 64, kernel_size=3, padding=1)
+        self.conv = nn.Conv1d(7, 64, kernel_size=3, padding=1)
 
         self.lstm = nn.LSTM(
             input_size=64,
@@ -15,13 +15,21 @@ class ActionModel(nn.Module):
             bidirectional=True
         )
 
+        self.att = nn.Linear(256, 1)
         self.fc = nn.Linear(256, num_classes)
 
     def forward(self, x):
-        x = self.conv(x)       # [B,64,T]
+
+        # ⭐⭐⭐ 防 NaN（关键）
+        x = torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+
+        x = self.conv(x)
         x = x.permute(0, 2, 1)
 
         x, _ = self.lstm(x)
-        x = x[:, -1, :]
+
+        w = torch.softmax(self.att(x), dim=1)
+
+        x = torch.sum(w * x, dim=1)
 
         return self.fc(x)
